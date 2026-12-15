@@ -1,0 +1,126 @@
+name: BE Authorized Media Conversion
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Cloudflare BE media job identifier
+        required: true
+        type: string
+      provider:
+        description: Authorized source provider
+        required: true
+        type: string
+      source_url:
+        description: Short-lived direct media URL issued by the BE Worker after rights approval
+        required: true
+        type: string
+      max_height:
+        description: Maximum output height
+        required: true
+        type: choice
+        options:
+          - "720"
+          - "480"
+        default: "720"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: be-media-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+jobs:
+  convert:
+    name: Convert authorized media to Roku-compatible MP4
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Validate dispatch input
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          PROVIDER: ${{ inputs.provider }}
+          SOURCE_URL: ${{ inputs.source_url }}
+          MAX_HEIGHT: ${{ inputs.max_height }}
+        run: |
+          set -euo pipefail
+          [[ "$JOB_ID" =~ ^[A-Za-z0-9_-]{8,128}$ ]] || { echo "Invalid job_id"; exit 1; }
+          [[ "$PROVIDER" =~ ^[a-z0-9_-]{2,40}$ ]] || { echo "Invalid provider"; exit 1; }
+          [[ "$MAX_HEIGHT" == "720" || "$MAX_HEIGHT" == "480" ]] || { echo "Unsupported output height"; exit 1; }
+          python3 - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          u = urlparse(os.environ["SOURCE_URL"])
+          if u.scheme != "https" or not u.hostname or u.username or u.password:
+              raise SystemExit("source_url must be a credential-free HTTPS URL")
+          host = u.hostname.lower()
+          if host == "youtube.com" or host.endswith(".youtube.com") or host == "youtu.be" or host.endswith(".youtu.be"):
+              raise SystemExit("YouTube source extraction/conversion is not supported")
+          if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+              raise SystemExit("Local source hosts are not allowed")
+          PY
+
+      - name: Download authorized source
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p work output
+          curl --fail --location --silent --show-error \
+            --proto '=https' --tlsv1.2 \
+            --max-time 600 --retry 2 --retry-all-errors \
+            --output work/source.bin "$SOURCE_URL"
+          size=$(stat -c%s work/source.bin)
+          if [ "$size" -le 0 ] || [ "$size" -gt 524288000 ]; then
+            echo "Source must be between 1 byte and 500 MiB"
+            exit 1
+          fi
+          file work/source.bin
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ffmpeg
+          ffmpeg -version | head -n 2
+
+      - name: Convert to constrained MP4
+        env:
+          MAX_HEIGHT: ${{ inputs.max_height }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          set -euo pipefail
+          ffmpeg -hide_banner -nostdin -y -i work/source.bin \
+            -map 0:v:0 -map '0:a:0?' \
+            -vf "scale='min(1280,iw)':'min(${MAX_HEIGHT},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2" \
+            -c:v libx264 -preset veryfast -profile:v main -level 3.1 \
+            -b:v 2500k -maxrate 3000k -bufsize 5000k \
+            -pix_fmt yuv420p -r 30 \
+            -c:a aac -b:a 128k -ac 2 -ar 48000 \
+            -movflags +faststart -max_muxing_queue_size 1024 \
+            "output/${JOB_ID}.mp4"
+          test -s "output/${JOB_ID}.mp4"
+          out_size=$(stat -c%s "output/${JOB_ID}.mp4")
+          if [ "$out_size" -gt 52428800 ]; then
+            echo "Output exceeds the BE temporary asset limit (50 MiB)"
+            exit 1
+          fi
+          ffprobe -v error -show_entries format=format_name,duration,size \
+            -show_entries stream=codec_name,codec_type,width,height \
+            -of json "output/${JOB_ID}.mp4" > "output/${JOB_ID}.json"
+          cat "output/${JOB_ID}.json"
+
+      - name: Publish short-lived artifact for Cloudflare retrieval
+        uses: actions/upload-artifact@v4
+        with:
+          name: be-media-${{ inputs.job_id }}
+          path: |
+            output/${{ inputs.job_id }}.mp4
+            output/${{ inputs.job_id }}.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Cleanup runner workspace
+        if: always()
+        run: rm -rf work output
