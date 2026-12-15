@@ -8,11 +8,11 @@ on:
         required: true
         type: string
       provider:
-        description: Authorized source provider
+        description: Authorized source provider identifier
         required: true
         type: string
       source_url:
-        description: Short-lived direct media URL issued by the BE Worker after rights approval
+        description: Provider video page URL approved by the BE Worker
         required: true
         type: string
       max_height:
@@ -33,56 +33,103 @@ concurrency:
 
 jobs:
   convert:
-    name: Convert authorized media to Roku-compatible MP4
+    name: Resolve authorized media and convert to Roku-compatible MP4
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Validate dispatch input
+      - name: Validate dispatch input and provider policy
+        id: policy
         env:
           JOB_ID: ${{ inputs.job_id }}
           PROVIDER: ${{ inputs.provider }}
           SOURCE_URL: ${{ inputs.source_url }}
           MAX_HEIGHT: ${{ inputs.max_height }}
+          PROVIDER_RULES: ${{ vars.BE_YTDLP_PROVIDER_RULES }}
         run: |
           set -euo pipefail
           [[ "$JOB_ID" =~ ^[A-Za-z0-9_-]{8,128}$ ]] || { echo "Invalid job_id"; exit 1; }
           [[ "$PROVIDER" =~ ^[a-z0-9_-]{2,40}$ ]] || { echo "Invalid provider"; exit 1; }
           [[ "$MAX_HEIGHT" == "720" || "$MAX_HEIGHT" == "480" ]] || { echo "Unsupported output height"; exit 1; }
+
           python3 - <<'PY'
-          import os
+          import json, os, re
           from urllib.parse import urlparse
+
           u = urlparse(os.environ["SOURCE_URL"])
           if u.scheme != "https" or not u.hostname or u.username or u.password:
               raise SystemExit("source_url must be a credential-free HTTPS URL")
-          host = u.hostname.lower()
+          host = u.hostname.lower().rstrip(".")
           if host == "youtube.com" or host.endswith(".youtube.com") or host == "youtu.be" or host.endswith(".youtu.be"):
               raise SystemExit("YouTube source extraction/conversion is not supported")
           if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
               raise SystemExit("Local source hosts are not allowed")
+
+          try:
+              rules = json.loads(os.environ.get("PROVIDER_RULES", ""))
+          except Exception as exc:
+              raise SystemExit(f"BE_YTDLP_PROVIDER_RULES must be valid JSON: {exc}")
+          provider = os.environ["PROVIDER"]
+          rule = rules.get(provider)
+          if not isinstance(rule, dict):
+              raise SystemExit("Provider is not configured for yt-dlp processing")
+          hosts = rule.get("hosts")
+          extractor = rule.get("extractor")
+          if not isinstance(hosts, list) or not hosts or not isinstance(extractor, str) or not extractor.strip():
+              raise SystemExit("Provider rule must define hosts[] and extractor")
+          allowed = [str(x).lower().lstrip(".").rstrip(".") for x in hosts]
+          if not any(host == d or host.endswith("." + d) for d in allowed):
+              raise SystemExit("Source host is not allowed for this provider")
+          try:
+              re.compile(extractor)
+          except re.error as exc:
+              raise SystemExit(f"Invalid extractor pattern for provider: {exc}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("extractor=" + extractor + "\n")
           PY
 
-      - name: Download authorized source
+      - name: Install FFmpeg and yt-dlp
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ffmpeg python3-venv
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip yt-dlp
+          ffmpeg -version | head -n 2
+          .venv/bin/yt-dlp --version
+
+      - name: Resolve and download one authorized provider asset with yt-dlp
         env:
           SOURCE_URL: ${{ inputs.source_url }}
+          MAX_HEIGHT: ${{ inputs.max_height }}
+          EXTRACTOR_PATTERN: ${{ steps.policy.outputs.extractor }}
         run: |
           set -euo pipefail
           mkdir -p work output
-          curl --fail --location --silent --show-error \
-            --proto '=https' --tlsv1.2 \
-            --max-time 600 --retry 2 --retry-all-errors \
-            --output work/source.bin "$SOURCE_URL"
-          size=$(stat -c%s work/source.bin)
-          if [ "$size" -le 0 ] || [ "$size" -gt 524288000 ]; then
-            echo "Source must be between 1 byte and 500 MiB"
+          .venv/bin/yt-dlp \
+            --ignore-config \
+            --use-extractors "$EXTRACTOR_PATTERN" \
+            --no-playlist --max-downloads 1 \
+            --max-filesize 500M \
+            --socket-timeout 20 --retries 2 --fragment-retries 2 \
+            --format "bestvideo[height<=${MAX_HEIGHT}]+bestaudio/best[height<=${MAX_HEIGHT}]" \
+            --merge-output-format mkv \
+            --no-write-thumbnail --no-write-info-json \
+            --no-write-subs --no-write-auto-subs \
+            --output "work/source.%(ext)s" \
+            "$SOURCE_URL"
+
+          shopt -s nullglob
+          sources=(work/source.*)
+          if [ "${#sources[@]}" -ne 1 ] || [ ! -s "${sources[0]}" ]; then
+            echo "yt-dlp must produce exactly one non-empty media file"
             exit 1
           fi
-          file work/source.bin
-
-      - name: Install FFmpeg
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends ffmpeg
-          ffmpeg -version | head -n 2
+          size=$(stat -c%s "${sources[0]}")
+          if [ "$size" -le 0 ] || [ "$size" -gt 524288000 ]; then
+            echo "Resolved source must be between 1 byte and 500 MiB"
+            exit 1
+          fi
+          printf 'Resolved source size: %s bytes\n' "$size"
 
       - name: Convert to constrained MP4
         env:
@@ -90,7 +137,10 @@ jobs:
           JOB_ID: ${{ inputs.job_id }}
         run: |
           set -euo pipefail
-          ffmpeg -hide_banner -nostdin -y -i work/source.bin \
+          shopt -s nullglob
+          sources=(work/source.*)
+          [ "${#sources[@]}" -eq 1 ] || { echo "Expected exactly one resolved source"; exit 1; }
+          ffmpeg -hide_banner -nostdin -y -i "${sources[0]}" \
             -map 0:v:0 -map '0:a:0?' \
             -vf "scale='min(1280,iw)':'min(${MAX_HEIGHT},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2" \
             -c:v libx264 -preset veryfast -profile:v main -level 3.1 \
@@ -123,4 +173,4 @@ jobs:
 
       - name: Cleanup runner workspace
         if: always()
-        run: rm -rf work output
+        run: rm -rf work output .venv
