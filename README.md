@@ -14,7 +14,7 @@ This repository contains the GitHub Actions media-processing runner used by Be E
 
 ## Required GitHub Actions repository variable
 
-Configure `BE_YTDLP_PROVIDER_RULES` in the GitHub mirror repository's Actions variables. This is a JSON object mapping each BE provider identifier to its approved host suffixes and yt-dlp extractor-name pattern:
+Configure `BE_MEDIA_PROVIDER_RULES` in the GitHub mirror repository's Actions variables. This is a JSON object mapping each BE provider identifier to its processing mode and approved host suffixes, plus an extractor pattern only for yt-dlp providers:
 
 ```json
 {
@@ -82,7 +82,7 @@ The host/extractor policy is an additional defense, not a substitute for the Wor
 ## Dispatch inputs
 
 - `job_id`: 8–128 characters, letters/numbers/underscore/hyphen.
-- `provider`: lowercase BE provider identifier configured in `BE_YTDLP_PROVIDER_RULES`.
+- `provider`: lowercase BE provider identifier configured in `BE_MEDIA_PROVIDER_RULES`.
 - `source_url`: short-lived HTTPS URL approved by the BE Worker. For PeerTube this must be the direct file URL returned by the public API; for yt-dlp providers it is the approved provider page URL.
 - `max_height`: 720 or 480.
 

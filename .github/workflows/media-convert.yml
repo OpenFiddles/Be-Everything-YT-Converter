@@ -44,7 +44,7 @@ jobs:
           PROVIDER: ${{ inputs.provider }}
           SOURCE_URL: ${{ inputs.source_url }}
           MAX_HEIGHT: ${{ inputs.max_height }}
-          PROVIDER_RULES: ${{ vars.BE_YTDLP_PROVIDER_RULES }}
+          PROVIDER_RULES: ${{ vars.BE_MEDIA_PROVIDER_RULES }}
         run: |
           set -euo pipefail
           [[ "$JOB_ID" =~ ^[A-Za-z0-9_-]{8,128}$ ]] || { echo "Invalid job_id"; exit 1; }
@@ -67,7 +67,7 @@ jobs:
           try:
               rules = json.loads(os.environ.get("PROVIDER_RULES", ""))
           except Exception as exc:
-              raise SystemExit(f"BE_YTDLP_PROVIDER_RULES must be valid JSON: {exc}")
+              raise SystemExit(f"BE_MEDIA_PROVIDER_RULES must be valid JSON: {exc}")
           provider = os.environ["PROVIDER"]
           rule = rules.get(provider)
           if not isinstance(rule, dict):
