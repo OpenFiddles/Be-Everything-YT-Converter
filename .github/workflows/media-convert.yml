@@ -79,49 +79,88 @@ jobs:
           allowed = [str(x).lower().lstrip(".").rstrip(".") for x in hosts]
           if not any(host == d or host.endswith("." + d) for d in allowed):
               raise SystemExit("Source host is not allowed for this provider")
-          try:
-              re.compile(extractor)
-          except re.error as exc:
-              raise SystemExit(f"Invalid extractor pattern for provider: {exc}")
+          mode = rule.get("mode", "yt-dlp")
+          if mode not in {"direct", "yt-dlp"}:
+              raise SystemExit("Provider mode must be direct or yt-dlp")
+          if mode == "yt-dlp":
+              if not isinstance(extractor, str) or not extractor.strip():
+                  raise SystemExit("yt-dlp provider rule must define extractor")
+              try:
+                  re.compile(extractor)
+              except re.error as exc:
+                  raise SystemExit(f"Invalid extractor pattern for provider: {exc}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write("extractor=" + extractor + "\n")
+              f.write("mode=" + mode + "\n")
+              f.write("extractor=" + (extractor if mode == "yt-dlp" else "") + "\n")
+              f.write("allowed_hosts=" + json.dumps(allowed, separators=(",", ":")) + "\n")
           PY
 
-      - name: Install FFmpeg and yt-dlp
+      - name: Install FFmpeg and optional yt-dlp
+        env:
+          MODE: ${{ steps.policy.outputs.mode }}
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends ffmpeg python3-venv
-          python3 -m venv .venv
-          .venv/bin/python -m pip install --upgrade pip yt-dlp
+          sudo apt-get install --yes --no-install-recommends ffmpeg
           ffmpeg -version | head -n 2
-          .venv/bin/yt-dlp --version
+          if [ "$MODE" = "yt-dlp" ]; then
+            sudo apt-get install --yes --no-install-recommends python3-venv
+            python3 -m venv .venv
+            .venv/bin/python -m pip install --upgrade pip yt-dlp
+            .venv/bin/yt-dlp --version
+          fi
 
-      - name: Resolve and download one authorized provider asset with yt-dlp
+      - name: Download one authorized media asset
         env:
           SOURCE_URL: ${{ inputs.source_url }}
           MAX_HEIGHT: ${{ inputs.max_height }}
+          MODE: ${{ steps.policy.outputs.mode }}
           EXTRACTOR_PATTERN: ${{ steps.policy.outputs.extractor }}
+          ALLOWED_HOSTS: ${{ steps.policy.outputs.allowed_hosts }}
         run: |
           set -euo pipefail
           mkdir -p work output
-          .venv/bin/yt-dlp \
-            --ignore-config \
-            --use-extractors "$EXTRACTOR_PATTERN" \
-            --no-playlist --max-downloads 1 \
-            --max-filesize 500M \
-            --socket-timeout 20 --retries 2 --fragment-retries 2 \
-            --format "bestvideo[height<=${MAX_HEIGHT}]+bestaudio/best[height<=${MAX_HEIGHT}]" \
-            --merge-output-format mkv \
-            --no-write-thumbnail --no-write-info-json \
-            --no-write-subs --no-write-auto-subs \
-            --output "work/source.%(ext)s" \
-            "$SOURCE_URL"
+          if [ "$MODE" = "direct" ]; then
+            # PeerTube's public REST API supplies files[].fileUrl (or
+            # streamingPlaylists[].files[].fileUrl). The Worker selects a
+            # permitted, non-HLS file and passes that exact HTTPS URL here.
+            effective_url=$(curl --fail --location --silent --show-error \
+              --proto '=https' --proto-redir '=https' --max-redirs 5 \
+              --retry 2 --connect-timeout 20 --max-time 900 \
+              --max-filesize 524288000 \
+              --output work/source.bin --write-out '%{url_effective}' \
+              "$SOURCE_URL")
+            EFFECTIVE_URL="$effective_url" python3 - <<'PY'
+          import json, os
+          from urllib.parse import urlparse
+          u = urlparse(os.environ["EFFECTIVE_URL"])
+          if u.scheme != "https" or not u.hostname or u.username or u.password:
+              raise SystemExit("Final media URL must remain credential-free HTTPS")
+          host = u.hostname.lower().rstrip(".")
+          allowed = json.loads(os.environ["ALLOWED_HOSTS"])
+          if not any(host == d or host.endswith("." + d) for d in allowed):
+              raise SystemExit("Media redirect ended outside the provider's approved host list")
+          PY
+            mv work/source.bin work/source.media
+          else
+            .venv/bin/yt-dlp \
+              --ignore-config \
+              --use-extractors "$EXTRACTOR_PATTERN" \
+              --no-playlist --max-downloads 1 \
+              --max-filesize 500M \
+              --socket-timeout 20 --retries 2 --fragment-retries 2 \
+              --format "bestvideo[height<=${MAX_HEIGHT}]+bestaudio/best[height<=${MAX_HEIGHT}]" \
+              --merge-output-format mkv \
+              --no-write-thumbnail --no-write-info-json \
+              --no-write-subs --no-write-auto-subs \
+              --output "work/source.%(ext)s" \
+              "$SOURCE_URL"
+          fi
 
           shopt -s nullglob
           sources=(work/source.*)
           if [ "${#sources[@]}" -ne 1 ] || [ ! -s "${sources[0]}" ]; then
-            echo "yt-dlp must produce exactly one non-empty media file"
+            echo "Downloader must produce exactly one non-empty media file"
             exit 1
           fi
           size=$(stat -c%s "${sources[0]}")
