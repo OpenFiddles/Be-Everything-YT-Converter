@@ -27,6 +27,23 @@ Configure `BE_YTDLP_PROVIDER_RULES` in the GitHub mirror repository's Actions va
 
 Replace the example with provider IDs, hostnames, and extractor names that BE has independently reviewed. Do not use broad catch-all patterns such as `.*`, `all`, or unrestricted generic extractors. The workflow fails closed if the variable is missing, malformed, or does not contain the requested provider. Because GitHub Actions executes in the mirror, this variable must be configured in the GitHub repository where the workflow runs.
 
+## Example: enable an approved PeerTube instance
+
+yt-dlp includes a dedicated `PeerTube` extractor. To enable a specific PeerTube instance, add its exact hostname to the GitHub Actions repository variable. For example, if BE has independently verified the instance and the Worker has approved the individual video's download, transcode, storage, and streaming rights:
+
+```json
+{
+  "peertube": {
+    "hosts": ["videos.example.org"],
+    "extractor": "^PeerTube$"
+  }
+}
+```
+
+Use the actual hostname of each verified instance; do not add a wildcard for all PeerTube instances. The BE Worker must still enforce its instance allowlist and per-video rights checks before dispatch. This setting enables yt-dlp resolution and FFmpeg conversion for approved PeerTube assets; it does not grant rights by itself.
+
+The same mechanism supports other yt-dlp extractors by using their exact extractor names and separately reviewed hostnames. Check the upstream supported-site list before adding a provider, because extractor availability can change: https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md
+
 ## Output and resource limits
 
 - MP4 container, H.264 video, AAC audio.
